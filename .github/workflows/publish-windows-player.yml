@@ -1,0 +1,51 @@
+name: Publish signed Windows Player
+
+on:
+  push:
+    branches: ['windows-player-upload/*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-player-${{ github.ref }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify and publish the archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#windows-player-upload/}"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then exit 1; fi
+          tag="windows-player-v$version"
+          zip="SignagePlayer-$version-win-x64.zip"
+          manifest="upload/signage-player-update.json"
+          cat upload/part-*.bin > "$zip"
+          sha256sum "$zip" > "$zip.sha256"
+          hash="$(cut -d ' ' -f 1 "$zip.sha256")"
+          size="$(wc -c < "$zip" | tr -d ' ')"
+          jq -er '.payload' "$manifest" | base64 --decode > "$RUNNER_TEMP/signage-update-payload.json"
+          jq -er '.signature' "$manifest" | base64 --decode > "$RUNNER_TEMP/signage-update-signature.bin"
+          base64 --decode update-public-key.txt | openssl pkey -pubin -inform DER -out "$RUNNER_TEMP/signage-update-public-key.pem"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/signage-update-public-key.pem" \
+            -signature "$RUNNER_TEMP/signage-update-signature.bin" "$RUNNER_TEMP/signage-update-payload.json"
+          jq -e --arg version "$version" --arg hash "$hash" --argjson size "$size" \
+            '.version == $version and .archiveSha256 == $hash and .archiveSize == $size' "$RUNNER_TEMP/signage-update-payload.json" >/dev/null
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq 'signage-player-update.json'
+          else
+            gh release create "$tag" "$zip" "$zip.sha256" "$manifest" --repo "$GITHUB_REPOSITORY" --target "$DEFAULT_BRANCH" --latest \
+              --title "Signage Player $version (Windows x64)" --notes 'Windows x64 向けの署名付き更新です。更新対応版では Ctrl+F12 から更新できます。'
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
